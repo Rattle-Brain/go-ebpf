@@ -43,6 +43,12 @@ char LICENSE[] SEC("license") = "GPL";
 // and is actually capped by /proc/sys/kernel/pid_max . Kernel defaults to 32768
 #define MAX_ENTRIES 16384
 
+// Size of the ring buffer in BYTES (not entries): a power of two and a
+// multiple of the page size. It must hold many full events (56 + 16384 bytes
+// each) so that bursts survive until userspace drains them; 16 KiB would not
+// even fit a single one. Keep it separate from MAX_ENTRIES.
+#define RINGBUF_SIZE (16 * 1024 * 1024)
+
 enum ssl_dir {
   DIR_READ = 0,  // data received (after decryption)
   DIR_WRITE = 1, // data sent (before encryption)
@@ -96,8 +102,21 @@ struct {
 // so a 40-byte HTTP request costs 40 bytes of ring space, not 16 KiB.
 struct {
   __uint(type, BPF_MAP_TYPE_RINGBUF);
-  __uint(max_entries, MAX_ENTRIES);
+  __uint(max_entries, RINGBUF_SIZE);
 } events SEC(".maps");
+
+// Wake-up policy, set by the Go loader before the program is loaded (a
+// `volatile const` lives in .rodata, so the verifier sees it as a constant).
+//
+//   0  default: bpf_ringbuf_output() decides; in practice, when the reader is
+//      keeping up, every single event wakes it up.
+//   N  batch: submit with BPF_RB_NO_WAKEUP and only force a wake-up once at
+//      least N bytes are waiting. The reader also polls on a timer, so a
+//      trickle of events is still delivered, just a bit later.
+//
+// A wake-up is not free: it queues work in the kernel from inside the traced
+// call, and costs the reader a syscall and a context switch per event.
+volatile const __u32 wakeup_bytes = 0;
 
 // Events that could not be delivered because the ring buffer was full.
 struct {
@@ -151,7 +170,14 @@ static __always_inline void emit(struct ssl_args *args, __u64 n, __u8 dir) {
   if (size > sizeof(*e)) // redundant at runtime, keeps the verifier happy
     return;
 
-  if (bpf_ringbuf_output(&events, e, size, 0) != 0) {
+  __u64 flags = 0;
+  if (wakeup_bytes) {
+    __u64 pending = bpf_ringbuf_query(&events, BPF_RB_AVAIL_DATA);
+    flags = pending + size >= wakeup_bytes ? BPF_RB_FORCE_WAKEUP
+                                           : BPF_RB_NO_WAKEUP;
+  }
+
+  if (bpf_ringbuf_output(&events, e, size, flags) != 0) {
     __u64 *cnt = bpf_map_lookup_elem(&dropped, &zero);
     if (cnt)
       (*cnt)++;

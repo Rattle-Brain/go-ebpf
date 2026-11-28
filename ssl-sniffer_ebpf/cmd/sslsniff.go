@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/cilium/ebpf/ringbuf"
 	"golang.org/x/sys/unix"
@@ -20,6 +21,13 @@ import (
 	"github.com/Rattle-Brain/go-ebpf/ssl-sniffer_ebpf/internal/event"
 	"github.com/Rattle-Brain/go-ebpf/ssl-sniffer_ebpf/internal/libs"
 	"github.com/Rattle-Brain/go-ebpf/ssl-sniffer_ebpf/internal/probe"
+)
+
+const (
+	// sniffer16MiB is the ring buffer size (RINGBUF_SIZE in the BPF code).
+	sniffer16MiB = 16 << 20
+	// flushEvery bounds how late an event can be shown with -batch.
+	flushEvery = 100 * time.Millisecond
 )
 
 // listFlag collects a repeatable / comma separated string flag.
@@ -50,10 +58,12 @@ func main() {
 		logPath   string
 		logData   bool
 		quiet     bool
+		batchKiB  int
 	)
 	flag.Var(&kindNames, "libs", "library families to hook: openssl, gnutls, nss (comma separated, default all). Firefox-based browsers use nss")
 	flag.Var(&extraLibs, "lib", "extra library or binary to hook, classified by its exported symbols (repeatable)")
 	flag.IntVar(&pid, "pid", 0, "only trace this process ID (filtered in the kernel)")
+	flag.IntVar(&batchKiB, "batch", 0, "batch ring buffer wake-ups: wake the reader only when this many KiB are pending (0 = on every event); events are delivered at most 100 ms late")
 	flag.Var(&comms, "comm", "only print events whose process or thread name is one of these (comma separated), e.g. firefox")
 	flag.IntVar(&verbosity, "v", event.LevelHeaders, "verbosity: 0 = one line per request/response, 1 = + headers, 2 = + bodies, 3 = everything (control frames, non-HTTP data)")
 	flag.BoolVar(&hexDump, "hex", false, "raw mode: hexdump every captured event, no HTTP decoding (ignores -v)")
@@ -97,7 +107,10 @@ func main() {
 		return
 	}
 
-	sniffer, attached, failed, err := probe.New(targets, probe.Options{PID: pid})
+	if batchKiB < 0 || batchKiB*1024 >= sniffer16MiB {
+		log.Fatalf("-batch must be between 0 and %d KiB", sniffer16MiB/1024-1)
+	}
+	sniffer, attached, failed, err := probe.New(targets, probe.Options{PID: pid, WakeupBytes: uint32(batchKiB) * 1024})
 	for _, f := range failed {
 		fmt.Fprintf(os.Stderr, "skipped: %v\n", f)
 	}
@@ -160,10 +173,18 @@ func main() {
 	procNames := map[uint32]string{}
 
 	for {
+		// With batched wake-ups the BPF side may leave events in the ring
+		// without notifying us, so never block for longer than flushEvery.
+		if batchKiB > 0 {
+			sniffer.Events.SetDeadline(time.Now().Add(flushEvery))
+		}
 		rec, err := sniffer.Events.Read()
 		if err != nil {
 			if errors.Is(err, ringbuf.ErrClosed) {
 				break
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				continue // every pending event has been read; poll again
 			}
 			log.Printf("reading ring buffer: %v", err)
 			continue

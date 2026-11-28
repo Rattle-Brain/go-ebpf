@@ -55,6 +55,12 @@ type Options struct {
 	// the kernel's uprobe machinery itself, so other processes never even run
 	// our BPF programs. 0 means every process.
 	PID int
+
+	// WakeupBytes batches ring buffer notifications: the BPF side only wakes
+	// the reader once this many bytes are pending. 0 wakes it on every event.
+	// With batching, the reader must poll with a deadline (see FlushEvery in
+	// cmd/sslsniff), or events could sit in the ring indefinitely.
+	WakeupBytes uint32
 }
 
 // Attachment reports which symbols were hooked in a given file.
@@ -84,7 +90,20 @@ func New(targets []Target, opts Options) (s *Sniffer, ok []Attachment, failed []
 	}
 
 	s = &Sniffer{}
-	if err := loadSnifferObjects(&s.objs, nil); err != nil {
+	spec, err := loadSniffer()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("loading BPF spec: %w", err)
+	}
+	if opts.WakeupBytes > 0 {
+		v, ok := spec.Variables["wakeup_bytes"]
+		if !ok {
+			return nil, nil, nil, errors.New("BPF object has no wakeup_bytes variable")
+		}
+		if err := v.Set(opts.WakeupBytes); err != nil {
+			return nil, nil, nil, fmt.Errorf("setting wakeup_bytes: %w", err)
+		}
+	}
+	if err := spec.LoadAndAssign(&s.objs, nil); err != nil {
 		var verr *ebpf.VerifierError
 		if errors.As(err, &verr) {
 			return nil, nil, nil, fmt.Errorf("loading BPF objects: %+v", verr)

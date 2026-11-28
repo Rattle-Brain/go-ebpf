@@ -50,6 +50,7 @@ const (
 	snifferProgSslRwExEnter   = "ssl_rw_ex_enter"
 	snifferProgSslWriteExExit = "ssl_write_ex_exit"
 	snifferProgSslWriteExit   = "ssl_write_exit"
+	snifferVarWakeupBytes     = "wakeup_bytes"
 )
 
 // loadSniffer returns the embedded CollectionSpec for sniffer.
@@ -117,6 +118,7 @@ type snifferMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type snifferVariableSpecs struct {
+	WakeupBytes *ebpf.VariableSpec `ebpf:"wakeup_bytes"`
 }
 
 // snifferObjects contains all objects after they have been loaded into the kernel.
@@ -158,6 +160,7 @@ func (m *snifferMaps) Close() error {
 //
 // It can be passed to loadSnifferObjects or ebpf.CollectionSpec.LoadAndAssign.
 type snifferVariables struct {
+	WakeupBytes *ebpf.Variable `ebpf:"wakeup_bytes"`
 }
 
 // snifferPrograms contains all programs after they have been loaded into the kernel.
